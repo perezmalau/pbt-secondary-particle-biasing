@@ -12,8 +12,13 @@ import progressbar
 import random
 import time
 import uproot4
+import gstools as gs
 from sklearn.cluster import DBSCAN
 from scipy.optimize import curve_fit
+from scipy.interpolate import RegularGridInterpolator
+from scipy.stats import norm
+from scipy.sparse import csr_matrix
+
 # import sys
 
 # ------------------------------------------------------
@@ -323,7 +328,7 @@ def save_comptcam_data(df_ideal, df_realistic, out_file):
 # Get a position vector for each voxel in the imaging volume
 def get_position_matrix(Xbins, Ybins, Zbins, xmin, xmax, ymin, ymax, zmin, zmax):
     x_positions = np.linspace(xmin, xmax, Xbins)
-    y_positions = np.linspace(ymax, ymin, Ybins)
+    y_positions = np.linspace(ymin, ymax, Ybins)
     z_positions = np.linspace(zmin, zmax, Zbins)
     X, Y, Z = np.meshgrid(x_positions, y_positions, z_positions, indexing='ij')
     position_matrix = np.stack([X, Y, Z], axis=-1)
@@ -485,6 +490,33 @@ def get_cones(df, r, k, on='pos'):
     print(f"{good_events} out of {len(df)} events were successfully reconstructed.")
     return cones
 
+def get_A_from_cones(cones, Xbins, Ybins, Zbins):
+    rows = []
+    cols = []
+
+
+    for k, cone in enumerate(cones):
+        inds = np.asarray(cone).T
+
+        flat_inds = np.ravel_multi_index(
+            inds,
+            dims = (Xbins, Ybins, Zbins)
+        )
+
+        rows.extend(np.full(len(flat_inds), k))
+        cols.extend(flat_inds)
+
+    data = np.ones(len(rows))
+
+    n_cones = len(cones)
+    n_voxels = Xbins * Ybins * Zbins
+
+    A = csr_matrix(
+        (data, (rows, cols)),
+        shape=(n_cones, n_voxels)
+    ) 
+    return(A)
+
 # Obtain simple, unweighted backprojection image from cone calculation
 def simple_back_projection(Xbins, Ybins, Zbins, cones):
     Stot = np.zeros([Xbins, Ybins, Zbins])
@@ -501,6 +533,7 @@ def stochastic_origin_ensemble(cones, Xbins, Ybins, Zbins, N_events, N_soe,
     t0 = time.time()
     probabilities = []
     all_SOEs = []
+    positions = []
 
     # Set initial state of the SOE
     D = np.zeros([Xbins, Ybins, Zbins])
@@ -543,6 +576,8 @@ def stochastic_origin_ensemble(cones, Xbins, Ybins, Zbins, N_events, N_soe,
                 D[old_pos[0], old_pos[1], old_pos[2]] -= 1  # update density value at old position
                 old_positions[k] = new_pos  # update definition of old position
 
+        positions.append(old_positions.copy())
+
         # Evaluate movement probability
         # TODO: incorporate notion of entropy as a means for convergence testing
         move_probability = 100*(moves_performed/N_events)
@@ -561,7 +596,451 @@ def stochastic_origin_ensemble(cones, Xbins, Ybins, Zbins, N_events, N_soe,
     bar.finish()
 
     print(f"Completion time {time.time() - t0:.2f} s")
-    return all_SOEs #, probabilities
+    return all_SOEs, positions #, probabilities
+
+# A Gibbs sampler for the posterior of the model using a referenc/error prior
+
+
+# A Gibbs sampler for the posterior of the model using a referenc/error prior
+def model_gibbs_sampler(cones, Xbins, Ybins, Zbins, Xbins_hist, Ybins_hist, N_events, N_soe,
+                             lambda_values, xmin, xmax, ymin, ymax, zmin, zmax, beta = 0.3):
+    t0 = time.time()
+    positions = []
+    shifts = []
+
+    #prior_u = gs.Matern(dim = 2, var = 9, len_scale=0.1, nu = 0.5)
+    #prior_v = gs.Matern(dim = 2, var = 0.05 ** 2, len_scale=0.1, nu = 0.5)
+
+    #u_srf = gs.SRF(prior_u)
+    #v_srf = gs.SRF(prior_v)
+
+    x = get_position_matrix(Xbins, Ybins, Zbins, xmin, xmax, ymin, ymax, zmin, zmax)[..., :2]
+    # Set initial state of the u, v, lambda
+    u = np.random.normal(0, 2, [Xbins, Ybins, Zbins, 2])
+    v = np.random.normal(0, 0.05, [Xbins, Ybins, Zbins])
+
+    u_prime = np.random.normal(0, 2, [Xbins, Ybins, Zbins, 2])
+    v_prime = np.random.normal(0, 0.05, [Xbins, Ybins, Zbins])
+    
+    x_positions = np.linspace(xmin, xmax, Xbins_hist)
+    y_positions = np.linspace(ymax, ymin, Ybins_hist)
+
+    lambda_ref = RegularGridInterpolator(
+        (x_positions, y_positions),
+        lambda_values,
+        method="linear",
+        bounds_error=False,
+        fill_value=np.min(lambda_values)
+    )
+
+    #u[..., 0, 0] = u_srf.structured([x_positions, y_positions])
+    #u[..., 0, 1] = u_srf.structured([x_positions, y_positions])
+
+    #v[..., 0] = v_srf.structured([x_positions, y_positions])
+
+    lambda_moves = 0
+
+    lam = lambda_ref(x - u) * np.exp(v)
+    old_positions = []
+    for cone in cones:
+        # we choose our first position within the current cone
+        optimumPos = random.choice(cone)  # returns tuple for 3D position
+        old_positions.append(optimumPos)
+    # Main loop
+    bar = progressbar.ProgressBar(maxval=N_soe, widgets=[progressbar.Bar('=', '[', ']'), ' ',
+                                                         progressbar.Percentage()])
+    bar.start()
+    for j in range(N_soe):
+        moves_performed = 0
+        for i in range(N_events): # Loop over N events that are subject to movement per iteration
+            k = random.randint(0, len(cones)-1)
+            old_pos = old_positions[k]
+            actual_cone = cones[k]
+            new_pos = random.choice(actual_cone)  # get a random position within the cone of event k
+
+            ratio = lam[tuple(new_pos)] / lam[tuple(old_pos)]
+            # acceptance_probability = min(1, ratio)
+            if ratio >= random.uniform(0, 1):
+                moves_performed += 1
+                old_positions[k] = new_pos  # update definition of old position
+
+        u_prime = np.random.normal(0, 2, [Xbins, Ybins, Zbins, 2])
+        v_prime = np.random.normal(0, 0.05, [Xbins, Ybins, Zbins])
+        
+
+        
+        u_new = u * (1 - beta) ** 0.5 + u_prime * beta ** 0.5
+        v_new = v * (1 - beta) ** 0.5 + v_prime * beta ** 0.5
+        
+        lam_new = lambda_ref(x - u_new) * np.exp(v_new)
+
+        log_ratio = len(cones) * (np.log(np.sum(lam_new)) - np.log(np.sum(lam)))
+        
+
+        for k in range(len(cones)):
+            pos = old_positions[k]
+            log_ratio += np.log(lam_new[tuple(pos)]) - np.log(lam[tuple(pos)])
+
+        if log_ratio >= np.log(random.uniform(0, 1)):
+            u, v, lam = u_new, v_new, lam_new
+            lambda_moves += 1
+
+
+        # Evaluate movement probability
+        # TODO: incorporate notion of entropy as a means for convergence testing
+        move_probability = 100*(moves_performed/N_events)
+
+        positions.append(old_positions.copy())
+
+        shift = u[Xbins // 2, Ybins //2, 0]
+        shifts.append(shift)
+        
+        bar.update(j + 1)
+    bar.finish()
+
+    print(f"Completion time {time.time() - t0:.2f} s")
+    print(f"event moves: {moves_performed:.0f}")
+    print(f"event move probability: {move_probability:.2f}%")
+    print(f"lambda moves: {lambda_moves:.0f}")
+    return positions, shifts
+
+def get_prior_mean_sd(values_list, Xbins, Ybins, Zbins, Xbins_hist, Ybins_hist, xmin, xmax, ymin, ymax, zmin, zmax):
+
+    x = get_position_matrix(Xbins, Ybins, Zbins, xmin, xmax, ymin, ymax, zmin, zmax)[..., :2]
+    x_positions = np.linspace(xmin, xmax, Xbins_hist)
+    y_positions = np.linspace(ymax, ymin, Ybins_hist)
+    shifts = [np.array([0, 0])] #np.array([0, 5]), np.array([0, -5]) ]
+
+    log_lambda_list = []
+    for values in values_list:
+        log_lambda = RegularGridInterpolator(
+                (x_positions, y_positions),
+                np.log(values + 10),
+                method="linear",
+                bounds_error=False,
+                fill_value=np.min(np.log(values + 10))
+            )
+        for shift in shifts:
+            log_lambda_list.append(log_lambda(x - shift))
+    lambda_array = np.asarray(log_lambda_list)
+    prior_mean = lambda_array.mean(axis = 0)
+    prior_sd = np.ptp(lambda_array, axis=0) / 4
+
+    return prior_mean, prior_sd
+
+
+
+def model_marginal_sampler(cones, Xbins, Ybins, Zbins, N_events, N_soe,
+                            prior_mean, prior_sd,
+                            xmin, xmax, ymin, ymax, zmin, zmax, beta = 0.3):
+    t0 = time.time()
+    positions = []
+
+    x_positions = np.linspace(xmin, xmax, Xbins)
+    y_positions = np.linspace(ymax, ymin, Ybins)
+    
+
+    #prior_u = gs.Matern(dim = 2, var = 9, len_scale=0.1, nu = 0.5)
+    #prior_v = gs.Matern(dim = 2, var = 1, len_scale=5, nu = 0.5)
+
+    #u_srf = gs.SRF(prior_u)
+    #v_srf = gs.SRF(prior_v)
+
+    x = get_position_matrix(Xbins, Ybins, Zbins, xmin, xmax, ymin, ymax, zmin, zmax)[..., :2]
+    # Set initial state of the u, v, lambda
+
+    log_lambda = RegularGridInterpolator(
+                    (x_positions, y_positions),
+                    prior_mean,
+                    method="linear",
+                    bounds_error=False,
+                    fill_value=np.min(prior_mean)
+                )
+
+    u = np.random.normal(0, 3, [Xbins, Ybins, Zbins, 2])
+    v = np.random.normal(0, 1, [Xbins, Ybins, Zbins])
+
+    #u_prime = np.random.normal(0, 3, [Xbins, Ybins, Zbins, 2])
+    v_prime = np.random.normal(0, 1, [Xbins, Ybins, Zbins])
+    
+
+    #u[..., 0, 0] = u_srf.structured([x_positions, y_positions])
+    #u[..., 0, 1] = u_srf.structured([x_positions, y_positions])
+
+    #v[..., 0] = v_srf.structured([x_positions, y_positions])
+
+    lambda_moves = 0
+
+    lam = np.exp(log_lambda(x - u)[..., 0] + prior_sd * v)
+    lam_flat = lam.ravel() #flatten array for quicker indexing
+    old_positions = []
+
+
+    masks = []
+    for cone in cones:
+        # we choose our first position within the current cone
+        optimumPos = random.choice(cone)  # returns tuple for 3D position
+        old_positions.append(optimumPos)
+        masks.append(tuple(np.asarray(cone).T))
+
+    A = get_A_from_cones(cones, Xbins, Ybins, Zbins)
+
+    cone_sums = A @ (lam_flat / lam_flat.sum())
+    
+    # Main loop
+    bar = progressbar.ProgressBar(maxval=N_soe, widgets=[progressbar.Bar('=', '[', ']'), ' ',
+                                                         progressbar.Percentage()])
+    bar.start()
+    for j in range(N_soe):
+        moves_performed = 0
+        for k in range(len(cones)): # Loop over N events that are subject to movement per iteration
+            
+            old_pos = old_positions[k]
+            actual_cone = cones[k]
+            weights = lam[masks[k]]
+            idx = np.random.choice(len(weights), p=weights/weights.sum())
+            new_pos = actual_cone[idx] # get a random position within the cone of event k
+
+ 
+            moves_performed += 1
+            old_positions[k] = new_pos  # update definition of old position
+
+        u_prime = np.random.normal(0, 3, [Xbins, Ybins, Zbins, 2])
+        v_prime = np.random.normal(0, 1, [Xbins, Ybins, Zbins])
+
+        #v_prime[..., 0] = v_srf.structured([x_positions, y_positions])
+        
+
+        
+        u_new = u * (1 - beta) ** 0.5 + u_prime * beta ** 0.5
+        v_new = v * (1 - beta) ** 0.5 + v_prime * beta ** 0.5
+        
+        lam_new = np.exp(log_lambda(x - u_new)[..., 0] + prior_sd * v_new)
+        lam_new_flat = lam_new.ravel()
+
+        log_ratio = len(cones) * (np.log(np.sum(lam_new)) - np.log(np.sum(lam)))
+        
+        cone_sums_new = A @ (lam_new_flat / lam_new_flat.sum())
+
+        log_ratio += np.sum(
+            np.log(cone_sums_new) -
+            np.log(cone_sums)
+        )
+        if log_ratio >= np.log(random.uniform(0, 1)):
+            v, lam, lam_flat, cone_sums = v_new, lam_new, lam_new_flat, cone_sums_new
+            lambda_moves += 1
+
+
+        # Evaluate movement probability
+        # TODO: incorporate notion of entropy as a means for convergence testing
+        move_probability = 100*(moves_performed/N_events)
+
+        positions.append(old_positions.copy())
+
+
+        bar.update(j + 1)
+    bar.finish()
+
+    print(f"Completion time {time.time() - t0:.2f} s")
+    print(f"event moves: {moves_performed:.0f}")
+    print(f"event move probability: {move_probability:.2f}%")
+    print(f"lambda moves: {lambda_moves:.0f}")
+    return positions
+
+
+def GRF_model_marginal_sampler(cones, Xbins, Ybins, Zbins, Xbins_hist, Ybins_hist, N_events, N_soe,
+                             lambda_values, xmin, xmax, ymin, ymax, zmin, zmax, beta = 0.3):
+    t0 = time.time()
+    positions = []
+    shifts = [] 
+
+    prior_u = gs.Matern(dim = 2, var = 9, len_scale=3, nu = 0.5)
+   #prior_v = gs.Matern(dim = 2, var = 0.05 ** 2, len_scale=1, nu = 0.5)
+
+    u_srf = gs.SRF(prior_u)
+    #v_srf = gs.SRF(prior_v)
+
+    x = get_position_matrix(Xbins, Ybins, Zbins, xmin, xmax, ymin, ymax, zmin, zmax)[..., :2]
+    # Set initial state of the u, v, lambda
+    u = np.random.normal(0, 3, [Xbins, Ybins, Zbins, 2])
+    v = np.random.normal(0, 0.1, [Xbins, Ybins, Zbins])
+
+    u_prime = np.random.normal(0, 3, [Xbins, Ybins, Zbins, 2])
+    v_prime = np.random.normal(0, 0.1, [Xbins, Ybins, Zbins])
+    
+    x_positions = np.linspace(xmin, xmax, Xbins_hist)
+    y_positions = np.linspace(ymax, ymin, Ybins_hist)
+
+    lambda_ref = RegularGridInterpolator(
+        (x_positions, y_positions),
+        lambda_values,
+        method="linear",
+        bounds_error=False,
+        fill_value=np.min(lambda_values)
+    )
+
+    u[..., 0, 0] = u_srf.structured([x_positions, y_positions])
+    u[..., 0, 1] = u_srf.structured([x_positions, y_positions])
+
+    #v[..., 0] = v_srf.structured([x_positions, y_positions])
+
+    lambda_moves = 0
+
+    lam = lambda_ref(x - u) * np.exp(v)
+    lam_flat = lam.ravel() #flatten array for quicker indexing
+    old_positions = []
+
+
+    masks = []
+    for cone in cones:
+        # we choose our first position within the current cone
+        optimumPos = random.choice(cone)  # returns tuple for 3D position
+        old_positions.append(optimumPos)
+        masks.append(tuple(np.asarray(cone).T))
+
+    A = get_A_from_cones(cones, Xbins, Ybins, Zbins)
+
+    cone_sums = A @ lam_flat
+    
+    # Main loop
+    bar = progressbar.ProgressBar(maxval=N_soe, widgets=[progressbar.Bar('=', '[', ']'), ' ',
+                                                         progressbar.Percentage()])
+    bar.start()
+    for j in range(N_soe):
+        moves_performed = 0
+        for k in range(len(cones)): # Loop over N events that are subject to movement per iteration
+            
+            old_pos = old_positions[k]
+            actual_cone = cones[k]
+            weights = lam[masks[k]]
+            idx = np.random.choice(len(weights), p=weights/weights.sum())
+            new_pos = actual_cone[idx] # get a random position within the cone of event k
+
+ 
+            moves_performed += 1
+            old_positions[k] = new_pos  # update definition of old position
+
+        u_prime[..., 0, 0] = u_srf.structured([x_positions, y_positions])
+        u_prime[..., 0, 1] = u_srf.structured([x_positions, y_positions])
+        
+        #v_prime[..., 0] = v_srf.structured([x_positions, y_positions])
+        
+        v_prime = np.random.normal(0, 0.1, [Xbins, Ybins, Zbins])
+
+        
+        u_new = u * (1 - beta) ** 0.5 + u_prime * beta ** 0.5
+        v_new = v * (1 - beta) ** 0.5 + v_prime * beta ** 0.5
+        
+        lam_new = lambda_ref(x - u_new) * np.exp(v_new)
+        lam_new_flat = lam_new.ravel()
+
+        log_ratio = len(cones) * (np.log(np.sum(lam_new)) - np.log(np.sum(lam)))
+        
+        cone_sums_new = A @ lam_new_flat
+
+        log_ratio += np.sum(
+            np.log(cone_sums_new) -
+            np.log(cone_sums)
+        )
+        if log_ratio >= np.log(random.uniform(0, 1)):
+            u, v, lam_flat, cone_sums = u_new, v_new, lam_new_flat, cone_sums_new
+            lambda_moves += 1
+
+
+        # Evaluate movement probability
+        # TODO: incorporate notion of entropy as a means for convergence testing
+        move_probability = 100*(moves_performed/N_events)
+
+        positions.append(old_positions.copy())
+
+        shift = u[Xbins // 2, Ybins //2, 0]
+        shifts.append(shift)
+        
+        bar.update(j + 1)
+    bar.finish()
+
+    print(f"Completion time {time.time() - t0:.2f} s")
+    print(f"event moves: {moves_performed:.0f}")
+    print(f"event move probability: {move_probability:.2f}%")
+    print(f"lambda moves: {lambda_moves:.0f}")
+    return positions, shifts
+
+def counts_from_positions(positions_list, Xbins, Ybins, Zbins):
+    D = np.zeros([len(positions_list), Xbins, Ybins, Zbins])
+    for i, positions in enumerate(positions_list):
+        for pos in positions:
+            D[i, pos[0], pos[1], pos[2]] += 1
+    return(D)
+
+def distal_edge_index(profile, q = 0.9):
+    if profile.ndim == 2:
+        idx = profile.shape[1] - 1 - np.argmax(
+        profile[:, ::-1] >= q * profile.max(axis=1, keepdims=True),
+        axis=1)
+    else:
+        idx = profile.size - 1 - np.argmax(
+            profile[::-1] >= q * profile.max()
+        )
+    return idx
+
+
+def draw_from_prior(cones, Xbins, Ybins, Zbins, Xbins_hist, Ybins_hist, N_events, N_soe,
+                             lambda_values, xmin, xmax, ymin, ymax, zmin, zmax, n_entries):
+    t0 = time.time()
+    shifts = []
+
+    mean_u = np.zeros(2)
+    cov_u = np.array([[2, 0], [0, 2]])
+
+    mean_sys = np.zeros(2)
+    cov_sys = np.array([[10,0],[0,10]])
+
+    x = get_position_matrix(Xbins, Ybins, Zbins, xmin, xmax, ymin, ymax, zmin, zmax)[..., :2]
+    # Set initial state of the u, v, lambda
+    sys = np.random.multivariate_normal(mean_sys, cov_sys, size = 1)
+    u = np.random.multivariate_normal(mean_u, cov_u, size = (Xbins, Ybins, Zbins))
+    v = np.random.normal(0, 0.03, size = (Xbins, Ybins, Zbins))
+
+    x_positions = np.linspace(xmin, xmax, Xbins_hist)
+    y_positions = np.linspace(ymax, ymin, Ybins_hist)
+
+    lambda_ref = RegularGridInterpolator(
+        (x_positions, y_positions),
+        lambda_values,
+        method="linear",
+        bounds_error=False,
+        fill_value=np.min(lambda_values)
+    )
+
+    lambda_moves = 0
+
+    lam = lambda_ref(x - u - sys) * np.exp(v)
+    old_positions = []
+    for cone in cones:
+        # we choose our first position within the current cone
+        optimumPos = random.choice(cone)  # returns tuple for 3D position
+        old_positions.append(optimumPos)
+    # Main loop
+    bar = progressbar.ProgressBar(maxval=N_soe, widgets=[progressbar.Bar('=', '[', ']'), ' ',
+                                                         progressbar.Percentage()])
+    bar.start()
+    for j in range(N_soe):
+
+        sys = np.random.multivariate_normal(mean_sys, cov_sys, size = 1)
+        u = np.random.multivariate_normal(mean_u, cov_u, size = (Xbins, Ybins, Zbins))
+        v = np.random.normal(0, 0.03, size = (Xbins, Ybins, Zbins))
+         
+        lam = lambda_ref(x - u - sys) * np.exp(v)
+        
+        lam_x = lam.sum(axis = (1,2))
+        gammas = np.random.multinomial(len(cones), pvals = lam_x / lam_x.sum())
+        shifts.append(distal_edge_index(gammas, q=0.8))
+        bar.update(j + 1)
+    bar.finish()
+
+    print(f"Completion time {time.time() - t0:.2f} s")
+    print(f"lambda moves: {lambda_moves:.0f}")
+    return shifts
 
 
 # Performs the SOE n_reps times to obtain the mean SOE each time, and returns the median of the means
