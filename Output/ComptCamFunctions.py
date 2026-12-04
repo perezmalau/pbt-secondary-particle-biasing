@@ -217,6 +217,17 @@ def get_detector_information(rootfile, Npix=120, pitch=0.5, stages_hit=2, pixlim
     df_all['Xcm_3'], df_all['Ycm_3'] = pixel_to_coordinate(df_all['Xcm_3'], df_all['Ycm_3'], Npix, pitch)
     return df_all.drop(['stages_hit'], axis=1)
 
+# Incorporate energy resolution of the better 5 mm CZT detector into the simulated data
+def blur_energies_3stage(df_merged, a=-2.836, b=0.853, fwhm_floor_keV=0.8):
+    dfb = df_merged.copy()
+    for col in ['Etot_1', 'Etot_2', 'Etot_3']:
+        energies = dfb[col].values * 1000
+        fwhm_keV = np.maximum(resolution(a, b, energies), fwhm_floor_keV)
+        blurred_energies = np.random.normal(energies, fwhm_keV/2.355)
+        dfb[col] = blurred_energies / 1000
+    return dfb
+
+
 # ------------------------------------------------------
 # ------------ GAMMA FALLOFF FUNCTIONS ----------------
 # ------------------------------------------------------
@@ -291,7 +302,8 @@ def get_comptcam_data(base_path,  n_files, low_energy=2, high_energy=7):
             df_measured['Zcm_1'] = 2.5
             df_measured['Zcm_2'] = 31.5
             df_measured['Zcm_3'] = 60.5
-            df_measured_cc = get_compton_scatters(df_measured, on='cm').sort_values(by='EventID')
+            df_measured_blurred = blur_energies_3stage(df_measured)
+            df_measured_cc = get_compton_scatters(df_measured_blurred, on='cm').sort_values(by='EventID')
             df_measured_ene = df_measured_cc[(df_measured_cc['initEnergy'] < high_energy) & (df_measured_cc['initEnergy'] > low_energy)]
             all_realistic_dfs.append(df_measured_ene)
             n_read += 1
