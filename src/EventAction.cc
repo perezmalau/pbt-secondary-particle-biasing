@@ -138,8 +138,9 @@ void EventAction::EndOfEventAction(const G4Event *event)
         pixelMaps[copyNo][{line, col}] += hit->GetEnergyDeposit();
     }
 
-    // Fill realistic detector information based on event coincidences and a detector threshold at 3 keV
+    // Fill realistic detector information based on event coincidences and a detector threshold at 3 keV and uphold of 700 keV
     constexpr G4double kEnergyThreshold = 0.003; // MeV
+    constexpr G4double kEnergyUphold = 0.7; // MeV
 
     // Realistic coincidence: at least 2 pixel maps are non-empty
     G4int realStagesHit = (G4int)!pixelMaps[0].empty() + (G4int)!pixelMaps[1].empty() + (G4int)!pixelMaps[2].empty();
@@ -150,7 +151,7 @@ void EventAction::EndOfEventAction(const G4Event *event)
         for (G4int sensorIdx = 0; sensorIdx < 3; sensorIdx++) {
             G4int ntupleIdx = 3 + sensorIdx;
             for (const auto &[coords, etot] : pixelMaps[sensorIdx]) {
-                if (etot <= kEnergyThreshold) continue;
+                if (etot <= kEnergyThreshold or etot >= kEnergyUphold) continue;
                 analysisManager->FillNtupleIColumn(ntupleIdx, 0, evtID);
                 analysisManager->FillNtupleIColumn(ntupleIdx, 1, coords.first);  // line
                 analysisManager->FillNtupleIColumn(ntupleIdx, 2, coords.second); // col
